@@ -81,11 +81,14 @@ def decode_body(text):
     """Decode the canonical base64 body of an enrollment response."""
     body = _text(text, MAX_BODY, 4)
     if len(body) % 4 != 0:
-        body = body + "=" * (-len(body) % 4)
-    if any(char not in B64 and char not in "-_" for char in body):
         raise ValueError(ERROR)
-    raw = base64.urlsafe_b64decode(body)
-    if not raw:
+    if any(char not in B64 for char in body):
+        raise ValueError(ERROR)
+    stripped = body.rstrip("=")
+    if "=" in stripped or len(body) - len(stripped) > 2:
+        raise ValueError(ERROR)
+    raw = base64.b64decode(body, validate=True)
+    if len(raw) != 32:
         raise ValueError(ERROR)
     return raw.hex()
 
@@ -103,6 +106,8 @@ def parse_request(document):
     san = []
     for item in raw_san:
         name = _name(item)
+        if name in san:
+            raise ValueError(ERROR)
         san.append(name)
     key_usage = _text(document["key_usage"], 32)
     if key_usage not in KEY_USAGES:
@@ -144,7 +149,7 @@ def authorize(state, headers, policy=DEFAULT_POLICY):
     if not isinstance(credential, str) or not credential.isascii():
         raise ValueError(ERROR)
     if mode == "basic":
-        if not credential.lower().startswith("basic "):
+        if not credential.startswith("Basic "):
             raise ValueError(ERROR)
         secret = credential[6:]
         if not 16 <= len(secret) <= 200:
@@ -158,6 +163,8 @@ def authorize(state, headers, policy=DEFAULT_POLICY):
         expected = hashlib.sha256(
             (state["subject"] + "|" + state["csr"]).encode("ascii")
         ).hexdigest()
+        if client_cert != expected:
+            raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "authorized"
     out["stage"] = "auth"
@@ -188,7 +195,7 @@ def verify_csr(state, csr):
         raise ValueError(ERROR)
     signature = _hex(csr["signature"], 64)
     subject = _text(csr["subject"], MAX_NAME)
-    if subject.lower() != state["subject"]:
+    if subject != state["subject"]:
         raise ValueError(ERROR)
     san = csr["san"]
     if not isinstance(san, list) or len(san) != len(state["san"]):
@@ -196,7 +203,7 @@ def verify_csr(state, csr):
     for item in san:
         if not isinstance(item, str):
             raise ValueError(ERROR)
-    if sorted(san) != sorted(state["san"]):
+    if san != state["san"]:
         raise ValueError(ERROR)
     if csr["key_usage"] != state["key_usage"]:
         raise ValueError(ERROR)
@@ -222,7 +229,7 @@ def transport(state, response):
         raise ValueError(ERROR)
     if _count(response["status"], 100, 599) != 200:
         raise ValueError(ERROR)
-    if not response["content_type"].startswith(MIME):
+    if not isinstance(response["content_type"], str) or response["content_type"] != MIME:
         raise ValueError(ERROR)
     if response["retry_after"] is not None:
         raise ValueError(ERROR)
@@ -259,7 +266,7 @@ def accept(state, cert, now=0):
     if not_after <= not_before:
         raise ValueError(ERROR)
     now = _count(now, 0, 10**10)
-    if not state["not_before"] <= now <= state["not_after"]:
+    if not_before < state["not_before"] or not_after > state["not_after"]:
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "response"
@@ -305,7 +312,7 @@ def run_enrollment(document, headers, csr, response, cert, policy=DEFAULT_POLICY
     try:
         delivered = transport(checked, response)
     except ValueError:
-        return _reject("csr", "response_envelope")
+        return _reject("transport", "response_envelope")
     try:
         issued = accept(delivered, cert, now)
     except ValueError:
